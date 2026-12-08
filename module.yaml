@@ -1,0 +1,39 @@
+schema_version: bunker.module/v1
+id: field-journal
+version: 0.0.1
+display_name: Bunker Field Journal
+enabled: false
+runtime:
+  kind: external-http
+  adapter: http-json-v1
+  endpoint_env: BUNKER_FIELD_JOURNAL_URL
+compatibility:
+  bunker: ">=0.4.11 <0.5.0"
+network:
+  mode: offline
+health:
+  ready: /health/ready
+  timeout_ms: 2500
+tools:
+  - name: field-journal.capabilities
+    description: Report enabled journal features without returning personal records.
+    risk: read
+    invocation:
+      method: POST
+      path: /tools/capabilities
+    input_schema:
+      type: object
+      additionalProperties: false
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [module, status, features]
+      properties:
+        module: {type: string, const: field-journal}
+        status: {type: string, const: ready}
+        features:
+          type: array
+          items: {type: string}
+    timeout_ms: 2500
+    idempotent: true
+    required_scopes: [field-journal.read]

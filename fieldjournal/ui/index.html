@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Полевой дневник · Bunker AI</title>
+  <link rel="stylesheet" href="/journal.css">
+  <script defer src="/journal.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">BUNKER AI / ЛОКАЛЬНЫЙ ПИЛОТ</p>
+      <h1>Полевой дневник</h1>
+      <p>Личные записи остаются на этом устройстве.</p>
+    </header>
+    <form id="access">
+      <label for="token">Короткоживущий токен дневника</label>
+      <input id="token" type="password" required autocomplete="off" spellcheck="false">
+      <button>Открыть записи</button>
+    </form>
+    <section id="workspace" hidden aria-labelledby="notes-heading">
+      <h2 id="notes-heading">Мои записи</h2>
+      <div class="actions">
+        <button id="export" type="button">Скачать ZIP</button>
+        <button id="close" type="button">Закрыть дневник</button>
+      </div>
+      <form id="note">
+        <label for="title">Заголовок</label>
+        <input id="title" maxlength="200" required>
+        <label for="body">Заметка</label>
+        <textarea id="body" maxlength="8000" rows="5"></textarea>
+        <button>Добавить запись</button>
+      </form>
+      <ul id="notes"></ul>
+      <button id="more" type="button" hidden>Ещё записи</button>
+    </section>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>
