@@ -69,7 +69,7 @@ const consoleURL = `http://127.0.0.1:${consolePort}`;
 const journalURL = `http://127.0.0.1:${journalPort}`;
 const primary = `${consoleURL}/api/field-journal`;
 const health = (url) => fetch(url, { signal: AbortSignal.timeout(500) }).then((response) => response.ok);
-const startJournal = (db) => start("journal", python, ["-B", "-m", "fieldjournal.app"], mod, {
+const startJournal = (db, source = mod) => start("journal", python, ["-B", "-m", "fieldjournal.app"], source, {
   FIELDJOURNAL_OBSERVATION_DB: db, FIELDJOURNAL_LISTEN_PORT: String(journalPort), BUNKER_MODULE_SIGNING_KEY: journalKey,
 });
 
@@ -122,27 +122,33 @@ try {
   const bob = await coreJSON("auth/register", "POST", { username: "journal-bob", password }, null);
   const grant = (scopes) => coreJSON("auth/module-scopes", "PUT", { user_id: bob.user.user_id, scopes }, alice.token);
   await grant(["field-journal.read"]);
+  const png = execFileSync(python, ["-B", "-c", "from PIL import Image; import sys; Image.new('RGB',(16,8),'red').save(sys.stdout.buffer,'PNG')"]);
+  const dataURL = `${gateway}/v1/modules/field-journal/observations`;
+  const coreAuth = { Authorization: `Bearer ${alice.token}` };
+  const waitForCore = () => waitFor(async () => (await fetch(dataURL, {
+    headers: coreAuth, signal: AbortSignal.timeout(700),
+  })).ok, gatewayProcess, "Core data plane");
   if (previous) {
-    previousPhotoSHA = execFileSync(python, ["-B", "-c", `
-from hashlib import sha256
-from io import BytesIO
-from pathlib import Path
-import sys
-from PIL import Image
-from fieldjournal.observations import ObservationStore
-store = ObservationStore(Path(sys.argv[1]))
-note = store.create(owner=sys.argv[2], title="Before module upgrade", notes="Legacy data")
-with BytesIO() as data, Image.new("RGB", (8, 16), "blue") as image:
-    image.save(data, "JPEG")
-    photo = store.add_photo(note.id, owner=sys.argv[2], revision=1, raw=data.getvalue())
-print(sha256(store.get_photo(note.id, photo.id, owner=sys.argv[2]).jpeg).hexdigest())
-`, database, alice.user.user_id], { cwd: previous, encoding: "utf8" }).trim();
+    const old = startJournal(database, previous);
+    await waitFor(() => health(`${journalURL}/health/ready`), old, "previous module startup");
+    await waitForCore();
+    const oldNote = await fetch(dataURL, { method: "POST", headers: { ...coreAuth, "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Before module upgrade", notes: "Legacy data" }) });
+    assert.equal(oldNote.status, 201);
+    const { result: { id } } = await oldNote.json();
+    const photoURL = `${dataURL}/${id}/photos`;
+    const oldPhoto = await fetch(photoURL, { method: "POST",
+      headers: { ...coreAuth, "Content-Type": "application/octet-stream", "If-Match": '"1"' }, body: png });
+    assert.equal(oldPhoto.status, 201);
+    const { result: { photo } } = await oldPhoto.json();
+    const jpeg = await fetch(`${photoURL}/${photo.id}`, { headers: coreAuth });
+    assert.equal(jpeg.status, 200);
+    previousPhotoSHA = createHash("sha256").update(Buffer.from(await jpeg.arrayBuffer())).digest("hex");
+    await stop(old);
   }
   let journal = startJournal(database);
   await waitFor(() => health(`${journalURL}/health/ready`), journal, "module startup");
-  await waitFor(async () => (await fetch(`${gateway}/v1/modules/field-journal/observations`, {
-    headers: { Authorization: `Bearer ${alice.token}` }, signal: AbortSignal.timeout(700),
-  })).ok, gatewayProcess, "Core data plane");
+  await waitForCore();
   const web = start("console", process.execPath, [join(consoleDir, "node_modules/next/dist/bin/next"), "start", "--hostname", "127.0.0.1", "--port", String(consolePort)], consoleDir, {
     BUNKER_GATEWAY_URL: gateway, NEXT_TELEMETRY_DISABLED: "1", NEXT_PUBLIC_BUNKER_FIELD_JOURNAL: "1",
   });
@@ -176,7 +182,6 @@ print(sha256(store.get_photo(note.id, photo.id, owner=sys.argv[2]).jpeg).hexdige
   await page.getByRole("button", { name: /Add note|Добавить запись/ }).click();
   const card = page.getByRole("article").filter({ hasText: "Alice private field note" });
   await card.getByRole("button", { name: /^(Photos|Фото)$/ }).click();
-  const png = execFileSync(python, ["-B", "-c", "from PIL import Image; import sys; Image.new('RGB',(16,8),'red').save(sys.stdout.buffer,'PNG')"]);
   await card.locator("input[type=file]").setInputFiles({ name: "sample.png", mimeType: "image/png", buffer: png });
   await card.getByRole("button", { name: /Attach photo|Добавить фото/ }).click();
   await card.getByRole("button", { name: /Open photo|Открыть фото/ }).click();
