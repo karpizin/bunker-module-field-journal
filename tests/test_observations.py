@@ -162,6 +162,30 @@ class ObservationStoreTests(unittest.TestCase):
             winner, = (photo for task in submitted if (photo := task.result()) is not None)
         self.assertEqual(self.store.list_photos(record.id, owner="alice"), (winner,))
 
+    def test_photo_deletion_and_note_edit_cannot_share_a_revision(self) -> None:
+        record = self.store.create(owner="alice", title="Before")
+        photo = self.store.add_photo(record.id, owner="alice", revision=1, raw=self.photo())
+
+        def try_write(operation):
+            try:
+                return operation()
+            except RevisionConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            removed = workers.submit(try_write, lambda: self.store.delete_photo(
+                record.id, photo.id, owner="alice", revision=2,
+            ))
+            edited = workers.submit(try_write, lambda: self.store.update(
+                record.id, owner="alice", revision=2, title="After", notes="",
+            ))
+        self.assertNotEqual(removed.result() is None, edited.result() is None)
+        updated = self.store.get(record.id, owner="alice")
+        self.assertEqual(updated.revision, 3)
+        self.assertEqual(updated.title, "After" if edited.result() is not None else "Before")
+        self.assertEqual(self.store.list_photos(record.id, owner="alice"),
+                         () if removed.result() is not None else (photo,))
+
     def test_adding_photo_table_preserves_existing_notes(self) -> None:
         record = self.store.create(owner="alice", title="Before photos")
         with closing(sqlite3.connect(self.database)) as db, db:

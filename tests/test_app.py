@@ -17,7 +17,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from fieldjournal.app import EXPORT_PATH, EXPORT_SCOPE, NOTES_PATH, FieldJournalServer, Settings, verify_token
+from fieldjournal.app import EDIT_SCOPE, EXPORT_PATH, EXPORT_SCOPE, NOTES_PATH, READ_SCOPE, FieldJournalServer, Settings, verify_token
 from fieldjournal.geo_context import GeoTrack
 
 KEY = b"k" * 32
@@ -59,7 +59,7 @@ class AuthTests(unittest.TestCase):
             verify_token(token(scp=["field-journal.edit"]), KEY, "field-journal.read")
 
 
-class JournalExportHTTPTests(unittest.TestCase):
+class JournalHTTPTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -87,12 +87,15 @@ class JournalExportHTTPTests(unittest.TestCase):
         cls.thread.join()
 
     def export(self, bearer=None, *, path=EXPORT_PATH, body=None, headers=None):
+        return self.call("GET", path, bearer, body=body, headers=headers)
+
+    def call(self, method, path, bearer=None, *, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
         headers = dict(headers or {})
         if bearer is not None:
             headers["Authorization"] = f"Bearer {bearer}"
         try:
-            connection.request("GET", path, body=body, headers=headers)
+            connection.request(method, path, body=body, headers=headers)
             result = connection.getresponse()
             return result.status, result.headers, result.read()
         finally:
@@ -260,6 +263,103 @@ class JournalExportHTTPTests(unittest.TestCase):
                                      body={"title": "Test", "notes": "", "owner": "bob"})[0], 400)
         self.assertEqual(self.mutate("DELETE", note.id, bearer, revision=3, body={})[0], 400)
         self.assertEqual(self.server.journal.get(note.id, owner="alice").title, "alice note")
+
+    def test_photo_upload_list_preview_export_and_delete(self) -> None:
+        owner = "photo-workflow"
+        bearer = token(sub=owner, scp=[READ_SCOPE, EDIT_SCOPE, EXPORT_SCOPE])
+        note = self.server.journal.create(owner=owner, title="Photo notes")
+        collection = f"{NOTES_PATH}/{note.id}/photos"
+        exif = Image.Exif()
+        exif[274] = 6
+        exif[34853] = {1: "N", 2: (1, 2, 3)}
+        assets = []
+        for revision, fmt in enumerate(("JPEG", "PNG"), 1):
+            raw = BytesIO()
+            with Image.new("RGB", (16, 8), "blue") as image:
+                image.save(raw, fmt, exif=exif)
+            status, _, body = self.call("POST", collection, bearer, body=raw.getvalue(), headers={
+                "Content-Type": "application/octet-stream", "If-Match": f'"{revision}"',
+            })
+            self.assertEqual(status, 201)
+            result = json.loads(body)["result"]
+            self.assertEqual(result["revision"], revision + 1)
+            assets.append(result["photo"])
+        self.assertEqual(self.server.journal.bind_geo(note.id, owner=owner, revision=3,
+                                                      track=GeoTrack("internal-track", subject=owner)), 4)
+        status, _, result = self.call("GET", collection, bearer)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(result)["result"]["items"], assets)
+        _, _, archive = self.export(bearer)
+        with ZipFile(BytesIO(archive)) as content:
+            row, = json.loads(content.read("journal.json"))["observations"]
+            self.assertEqual(row["id"], note.id)
+            self.assertNotIn("geo", row)
+            for asset in assets:
+                photo_id = asset["id"]
+                status, headers, photo = self.call("GET", f"{collection}/{photo_id}", bearer)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Content-Type"], "image/jpeg")
+                self.assertEqual(headers["Cache-Control"], "no-store, private")
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+                with Image.open(BytesIO(photo)) as preview:
+                    self.assertEqual((preview.format, preview.size), ("JPEG", (8, 16)))
+                    self.assertFalse(preview.getexif())
+                self.assertEqual(photo, content.read(f"photos/{note.id}/{photo_id}.jpg"))
+
+        photo_id = assets[0]["id"]
+        location = f"{collection}/{photo_id}"
+        self.assertEqual(self.call("DELETE", location, bearer)[0], 428)
+        self.assertEqual(self.call("DELETE", location, bearer, headers={"If-Match": '"3"'})[0], 412)
+        status, _, body = self.call("DELETE", location, bearer, headers={"If-Match": '"4"'})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["result"]["revision"], 5)
+        self.assertEqual(self.call("GET", location, bearer)[0], 404)
+        self.assertEqual(json.loads(self.call("GET", collection, bearer)[2])["result"]["items"], assets[1:])
+        with ZipFile(BytesIO(self.export(bearer)[2])) as remaining:
+            self.assertNotIn(f"photos/{note.id}/{photo_id}.jpg", remaining.namelist())
+
+    def test_photo_endpoints_do_not_disclose_or_modify_another_owners_data(self) -> None:
+        note, photo = self.data["bob"]
+        collection = f"{NOTES_PATH}/{note.id}/photos"
+        item = f"{collection}/{photo.id}"
+        alice = token(sub="alice", scp=[READ_SCOPE, EDIT_SCOPE])
+        for path in (collection, item):
+            with self.subTest(path=path):
+                self.assertEqual(self.call("GET", path)[0], 401)
+                self.assertEqual(self.call("GET", path, token(sub="bob", scp=[EDIT_SCOPE]))[0], 403)
+                self.assertEqual(self.call("GET", path, alice)[0], 404)
+        photo_bytes = self.server.journal.get_photo(note.id, photo.id, owner="bob").jpeg
+        headers = {"Content-Type": "application/octet-stream", "If-Match": '"3"'}
+        self.assertEqual(self.call("POST", collection, token(sub="bob"), body=photo_bytes, headers=headers)[0], 403)
+        self.assertEqual(self.call("DELETE", item, token(sub="bob"), headers=headers)[0], 403)
+        self.assertEqual(self.call("POST", collection, alice, body=photo_bytes, headers=headers)[0], 404)
+        self.assertEqual(self.call("DELETE", item, alice, headers=headers)[0], 404)
+        self.assertEqual(self.server.journal.get(note.id, owner="bob").revision, 3)
+
+    def test_photo_upload_rejects_bad_format_limits_busy_or_stale_without_writing(self) -> None:
+        owner = "photo-invalid"
+        note = self.server.journal.create(owner=owner, title="Photos")
+        collection = f"{NOTES_PATH}/{note.id}/photos"
+        bearer = token(sub=owner, scp=[EDIT_SCOPE])
+        bob_note, bob_photo = self.data["bob"]
+        photo = self.server.journal.get_photo(bob_note.id, bob_photo.id, owner="bob").jpeg
+        headers = {"Content-Type": "application/octet-stream", "If-Match": '"1"'}
+        self.assertEqual(self.call("POST", collection, bearer, body=photo)[0], 428)
+        self.assertEqual(self.call("POST", collection, bearer, body=photo, headers={"If-Match": '"1"'})[0], 415)
+        self.assertEqual(self.call("POST", collection, bearer, body=b"not a photo", headers=headers)[0], 422)
+        with patch("fieldjournal.app.MAX_PHOTO_BYTES", 10):
+            self.assertEqual(self.call("POST", collection, bearer, body=photo, headers=headers)[0], 413)
+        with patch("fieldjournal.observations.MAX_PHOTOS_PER_OBSERVATION", 0):
+            status, _, body = self.call("POST", collection, bearer, body=photo, headers=headers)
+            self.assertEqual(status, 413)
+            self.assertEqual(json.loads(body)["error"]["code"], "photo_quota")
+        with self.server.photo_upload_slot:
+            self.assertEqual(self.call("POST", collection, bearer, body=photo, headers=headers)[0], 503)
+        self.assertEqual(self.server.journal.get(note.id, owner=owner).revision, 1)
+        self.assertEqual(self.server.journal.list_photos(note.id, owner=owner), ())
+        self.assertEqual(self.call("POST", collection, bearer, body=photo, headers=headers)[0], 201)
+        self.assertEqual(self.call("POST", collection, bearer, body=photo, headers=headers)[0], 412)
+        self.assertEqual(len(self.server.journal.list_photos(note.id, owner=owner)), 1)
 
 
 if __name__ == "__main__":

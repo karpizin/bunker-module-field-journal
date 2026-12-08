@@ -299,6 +299,32 @@ class ObservationStore:
             ).fetchone()
         return StoredPhoto(PhotoInfo(*row[:-1]), row[-1]) if row is not None else None
 
+    def delete_photo(self, identifier: str, photo_id: str, *, owner: str, revision: int) -> int | None:
+        _caller(owner)
+        _identifier(identifier)
+        _identifier(photo_id)
+        _revision(revision)
+        if revision == _MAX_REVISION:
+            raise ObservationError("observation revision cannot be incremented")
+        keys = (owner, identifier, photo_id)
+        with closing(self._connect()) as db, db:
+            cursor = db.execute(
+                """DELETE FROM observation_photos WHERE owner = ? AND observation_id = ? AND id = ?
+                   AND EXISTS (SELECT 1 FROM observations WHERE owner = ? AND id = ? AND revision = ?)""",
+                (*keys, owner, identifier, revision),
+            )
+            if not cursor.rowcount:
+                if db.execute(
+                    "SELECT 1 FROM observation_photos WHERE owner = ? AND observation_id = ? AND id = ?", keys,
+                ).fetchone() is not None:
+                    self._require_current_or_missing(db, owner, identifier)
+                return None
+            db.execute(
+                "UPDATE observations SET revision = revision + 1, updated_at = ? WHERE owner = ? AND id = ?",
+                (_now(), owner, identifier),
+            )
+        return revision + 1
+
     @staticmethod
     def _geo(db: sqlite3.Connection, identifier: str, owner: str) -> ObservationGeo | None:
         row = db.execute(
