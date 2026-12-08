@@ -21,7 +21,7 @@ from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from .observations import ExportLimitExceeded, ObservationError, ObservationStore
+from .observations import ExportLimitExceeded, ObservationError, ObservationStore, RevisionConflict
 
 MODULE_ID = "field-journal"
 MAX_BODY_BYTES = 65536
@@ -271,6 +271,63 @@ class FieldJournalHandler(BaseHTTPRequestHandler):
             "items": [asdict(row) for row in rows[:PAGE_SIZE]],
             "next": rows[PAGE_SIZE - 1].id if len(rows) > PAGE_SIZE else None,
         }})
+
+    def do_PUT(self) -> None:
+        self._mutate_note(delete=False)
+
+    def do_DELETE(self) -> None:
+        self._mutate_note(delete=True)
+
+    def _mutate_note(self, *, delete: bool) -> None:
+        def fail(status: HTTPStatus, code: str) -> None:
+            self._respond(status, {"ok": False, "error": {"code": code}})
+
+        prefix = NOTES_PATH + "/"
+        if not self.path.startswith(prefix):
+            fail(HTTPStatus.NOT_FOUND, "not_found")
+            return
+        claims = self._authenticate(EDIT_SCOPE)
+        if claims is None:
+            return
+        identifier = self.path.removeprefix(prefix)
+        versions = self.headers.get_all("If-Match", [])
+        if not versions:
+            fail(HTTPStatus.PRECONDITION_REQUIRED, "revision_required")
+            return
+        if len(versions) != 1 or not re.fullmatch(r'"[1-9][0-9]{0,18}"', versions[0]):
+            fail(HTTPStatus.BAD_REQUEST, "invalid_revision")
+            return
+        revision = int(versions[0][1:-1])
+        journal = self.server.journal
+        try:
+            if delete:
+                lengths = self.headers.get_all("Content-Length", [])
+                if self.headers.get_all("Transfer-Encoding") or lengths not in ([], ["0"]):
+                    raise ObservationError("delete does not accept a body")
+                found = journal.delete(identifier, owner=claims["sub"], revision=revision)
+                result = {"id": identifier, "deleted": True}
+            else:
+                arguments = self._read_arguments()
+                if arguments is None:
+                    return
+                if arguments.keys() != {"title", "notes"}:
+                    raise ObservationError("unexpected update fields")
+                row = journal.update(identifier, owner=claims["sub"], revision=revision, **arguments)
+                found = row is not None
+                result = asdict(row) if row is not None else None
+        except RevisionConflict:
+            fail(HTTPStatus.PRECONDITION_FAILED, "revision_conflict")
+            return
+        except ObservationError:
+            fail(HTTPStatus.BAD_REQUEST, "invalid_arguments")
+            return
+        except sqlite3.Error:
+            fail(HTTPStatus.SERVICE_UNAVAILABLE, "storage_unavailable")
+            return
+        if not found:
+            fail(HTTPStatus.NOT_FOUND, "not_found")
+            return
+        self._respond(HTTPStatus.OK, {"ok": True, "result": result})
 
     def do_POST(self) -> None:
         if self.path not in (NOTES_PATH, "/tools/capabilities"):

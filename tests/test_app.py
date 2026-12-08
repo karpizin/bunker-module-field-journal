@@ -196,6 +196,71 @@ class JournalExportHTTPTests(unittest.TestCase):
             self.assertIsNone(result["next"])
             self.assertEqual([row["id"] for row in result["items"]], journals[1:])
 
+    def mutate(self, method, identifier, bearer=None, *, revision=1, body=None, extra_headers=None):
+        headers = dict(extra_headers or {})
+        if bearer is not None:
+            headers["Authorization"] = f"Bearer {bearer}"
+        if revision is not None:
+            headers["If-Match"] = f'"{revision}"'
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body)
+        with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)) as connection:
+            connection.request(method, f"{NOTES_PATH}/{identifier}", body=body, headers=headers)
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+    def test_owner_can_edit_and_delete_only_current_revision(self) -> None:
+        owner = "edit-test"
+        bearer = token(sub=owner, scp=["field-journal.edit"])
+        note = self.server.journal.create(owner=owner, title="Before")
+        payload = {"title": "Новая запись", "notes": "Содержимое"}
+        status, response = self.mutate("PUT", note.id, bearer, body=payload)
+        self.assertEqual(status, 200)
+        row = response["result"]
+        self.assertEqual((row["id"], row["title"], row["notes"], row["revision"]),
+                         (note.id, payload["title"], payload["notes"], 2))
+        self.assertEqual(row["created_at"], note.created_at)
+        for method, body in (("PUT", {"title": "Stale", "notes": ""}), ("DELETE", None)):
+            with self.subTest(method=method):
+                status, response = self.mutate(method, note.id, bearer, body=body)
+                self.assertEqual(status, 412)
+                self.assertEqual(response["error"]["code"], "revision_conflict")
+                self.assertEqual(self.server.journal.get(note.id, owner=owner).title, payload["title"])
+        status, response = self.mutate("DELETE", note.id, bearer, revision=2)
+        self.assertEqual(status, 200)
+        self.assertEqual(response["result"], {"id": note.id, "deleted": True})
+        self.assertIsNone(self.server.journal.get(note.id, owner=owner))
+        self.assertEqual(self.mutate("DELETE", note.id, bearer, revision=2)[0], 404)
+
+    def test_mutations_require_edit_scope_and_do_not_disclose_other_subjects(self) -> None:
+        bob_note, _ = self.data["bob"]
+        alice = token(sub="alice", scp=["field-journal.edit"])
+        for method, body in (("PUT", {"title": "Test", "notes": ""}), ("DELETE", None)):
+            with self.subTest(method=method):
+                self.assertEqual(self.mutate(method, bob_note.id, body=body)[0], 401)
+                self.assertEqual(self.mutate(method, bob_note.id, token(sub="bob"), body=body)[0], 403)
+                missing = self.mutate(method, "0" * 32, alice, body=body)
+                self.assertEqual(missing[0], 404)
+                foreign = self.mutate(method, bob_note.id, alice, body=body,
+                                      extra_headers={"X-Owner-Id": "bob"})
+                self.assertEqual(foreign, missing)
+        self.assertEqual(self.server.journal.get(bob_note.id, owner="bob").title, "bob note")
+
+    def test_mutations_reject_missing_revision_or_unexpected_arguments(self) -> None:
+        bearer = token(sub="alice", scp=["field-journal.edit"])
+        note, _ = self.data["alice"]
+        for method, body in (("PUT", {"title": "Test", "notes": ""}), ("DELETE", None)):
+            with self.subTest(method=method):
+                status, response = self.mutate(method, note.id, bearer, revision=None, body=body)
+                self.assertEqual(status, 428)
+                self.assertEqual(response["error"]["code"], "revision_required")
+                self.assertEqual(self.mutate(method, note.id, bearer, revision=0, body=body)[0], 400)
+        self.assertEqual(self.mutate("PUT", note.id, bearer, revision=3,
+                                     body={"title": "Test", "notes": "", "owner": "bob"})[0], 400)
+        self.assertEqual(self.mutate("DELETE", note.id, bearer, revision=3, body={})[0], 400)
+        self.assertEqual(self.server.journal.get(note.id, owner="alice").title, "alice note")
+
 
 if __name__ == "__main__":
     unittest.main()

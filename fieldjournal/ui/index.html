@@ -30,7 +30,10 @@
         <input id="title" maxlength="200" required>
         <label for="body">Заметка</label>
         <textarea id="body" maxlength="8000" rows="5"></textarea>
-        <button>Добавить запись</button>
+        <div class="actions">
+          <button id="save-note">Добавить запись</button>
+          <button id="cancel-edit" type="button" hidden>Отменить правку</button>
+        </div>
       </form>
       <ul id="notes"></ul>
       <button id="more" type="button" hidden>Ещё записи</button>
