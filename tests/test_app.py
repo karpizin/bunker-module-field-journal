@@ -17,7 +17,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from fieldjournal.app import EDIT_SCOPE, EXPORT_PATH, EXPORT_SCOPE, NOTES_PATH, READ_SCOPE, FieldJournalServer, Settings, verify_token
+from fieldjournal.app import EDIT_SCOPE, EXPORT_PATH, EXPORT_SCOPE, GATEWAY_EXPORT_SCOPE, NOTES_PATH, READ_SCOPE, FieldJournalServer, Settings, verify_token
 from fieldjournal.geo_context import GeoTrack
 
 KEY = b"k" * 32
@@ -128,6 +128,11 @@ class JournalHTTPTests(unittest.TestCase):
                 self.assertEqual(self.export(bearer)[0], 401)
                 export.assert_not_called()
         self.assertEqual(self.export(token())[0], 403)
+
+    def test_gateway_export_grant_does_not_grant_ordinary_read_access(self) -> None:
+        bearer = token(sub="alice", scp=[GATEWAY_EXPORT_SCOPE])
+        self.assertEqual(self.export(bearer)[0], 200)
+        self.assertEqual(self.export(bearer, path=NOTES_PATH)[0], 403)
 
     def test_export_rejects_arguments_and_refuses_busy_or_over_limit(self) -> None:
         bearer = token(sub="alice", scp=[EXPORT_SCOPE])

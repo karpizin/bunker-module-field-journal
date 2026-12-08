@@ -29,6 +29,7 @@ MAX_BODY_BYTES = 65536
 PAGE_SIZE = 50
 EXPORT_PATH = "/v1/observations/export"
 EXPORT_SCOPE = "field-journal.export"
+GATEWAY_EXPORT_SCOPE = "field-journal.export.read"
 NOTES_PATH = "/v1/observations"
 PHOTO_PATH = re.compile(rf"{NOTES_PATH}/([0-9a-f]{{32}})/photos(?:/([0-9a-f]{{32}}))?")
 EDIT_SCOPE = "field-journal.edit"
@@ -77,7 +78,7 @@ class Settings:
         return cls(host=host, port=port, signing_key=key, observation_db=Path(configured_db))
 
 
-def verify_token(token: str, signing_key: bytes, required_scope: str) -> dict[str, Any]:
+def verify_token(token: str, signing_key: bytes, required_scope: str | tuple[str, ...]) -> dict[str, Any]:
     if not token.isascii():
         raise ValueError("invalid token encoding")
     parts = token.split(".")
@@ -107,7 +108,8 @@ def verify_token(token: str, signing_key: bytes, required_scope: str) -> dict[st
     scopes = claims.get("scp")
     if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
         raise ValueError("invalid token scopes")
-    if required_scope not in scopes:
+    accepted = (required_scope,) if isinstance(required_scope, str) else required_scope
+    if not any(scope in scopes for scope in accepted):
         raise PermissionError("required scope is missing")
     return claims
 
@@ -150,7 +152,7 @@ class FieldJournalHandler(BaseHTTPRequestHandler):
         else:
             self._respond(HTTPStatus.NOT_FOUND, {"ok": False, "error": {"code": "not_found", "message": "Route not found", "retryable": False}})
 
-    def _authenticate(self, scope: str) -> dict[str, Any] | None:
+    def _authenticate(self, scope: str | tuple[str, ...]) -> dict[str, Any] | None:
         values = self.headers.get_all("Authorization", [])
         authorization = values[0] if len(values) == 1 else ""
         if not authorization.lower().startswith("bearer "):
@@ -170,7 +172,7 @@ class FieldJournalHandler(BaseHTTPRequestHandler):
         }})
 
     def _export_journal(self, journal: ObservationStore) -> None:
-        claims = self._authenticate(EXPORT_SCOPE)
+        claims = self._authenticate((EXPORT_SCOPE, GATEWAY_EXPORT_SCOPE))
         if claims is None:
             return
         lengths = self.headers.get_all("Content-Length", [])

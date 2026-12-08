@@ -1,6 +1,6 @@
 schema_version: bunker.module/v1
 id: field-journal
-version: 0.0.1
+version: 0.1.0
 display_name: Bunker Field Journal
 enabled: false
 runtime:
@@ -14,6 +14,20 @@ network:
 health:
   ready: /health/ready
   timeout_ms: 2500
+data_plane:
+  protocol: bunker.module.jobs/v1
+  base_path: /v1
+  views:
+    - {method: GET, path: /observations, required_scopes: [field-journal.read]}
+    - {method: GET, path: /observations/export, required_scopes: [field-journal.export.read]}
+    - {method: GET, path: '/observations/{note}/photos', required_scopes: [field-journal.read]}
+    - {method: GET, path: '/observations/{note}/photos/{photo}', required_scopes: [field-journal.read]}
+  commands:
+    - {method: POST, path: /observations, required_scopes: [field-journal.edit]}
+    - {method: PUT, path: '/observations/{note}', required_scopes: [field-journal.edit]}
+    - {method: DELETE, path: '/observations/{note}', required_scopes: [field-journal.edit]}
+    - {method: POST, path: '/observations/{note}/photos', required_scopes: [field-journal.edit]}
+    - {method: DELETE, path: '/observations/{note}/photos/{photo}', required_scopes: [field-journal.edit]}
 tools:
   - name: field-journal.capabilities
     description: Report enabled journal features without returning personal records.
