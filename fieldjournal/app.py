@@ -21,14 +21,17 @@ from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from .observations import ExportLimitExceeded, ObservationError, ObservationStore
+from .observations import ExportLimitExceeded, ObservationError, ObservationStore, PhotoQuotaExceeded, RevisionConflict
+from .photos import MAX_PHOTO_BYTES, PhotoError
 
 MODULE_ID = "field-journal"
 MAX_BODY_BYTES = 65536
 PAGE_SIZE = 50
 EXPORT_PATH = "/v1/observations/export"
 EXPORT_SCOPE = "field-journal.export"
+GATEWAY_EXPORT_SCOPE = "field-journal.export.read"
 NOTES_PATH = "/v1/observations"
+PHOTO_PATH = re.compile(rf"{NOTES_PATH}/([0-9a-f]{{32}})/photos(?:/([0-9a-f]{{32}}))?")
 EDIT_SCOPE = "field-journal.edit"
 UI_DIR = Path(__file__).with_name("ui")
 READ_SCOPE = "field-journal.read"
@@ -75,7 +78,7 @@ class Settings:
         return cls(host=host, port=port, signing_key=key, observation_db=Path(configured_db))
 
 
-def verify_token(token: str, signing_key: bytes, required_scope: str) -> dict[str, Any]:
+def verify_token(token: str, signing_key: bytes, required_scope: str | tuple[str, ...]) -> dict[str, Any]:
     if not token.isascii():
         raise ValueError("invalid token encoding")
     parts = token.split(".")
@@ -105,7 +108,8 @@ def verify_token(token: str, signing_key: bytes, required_scope: str) -> dict[st
     scopes = claims.get("scp")
     if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
         raise ValueError("invalid token scopes")
-    if required_scope not in scopes:
+    accepted = (required_scope,) if isinstance(required_scope, str) else required_scope
+    if not any(scope in scopes for scope in accepted):
         raise PermissionError("required scope is missing")
     return claims
 
@@ -118,6 +122,7 @@ class FieldJournalServer(ThreadingHTTPServer):
         self.settings = settings
         self.journal = ObservationStore(settings.observation_db)
         self.export_slot = BoundedSemaphore(1)
+        self.photo_upload_slot = BoundedSemaphore(1)
         super().__init__(address, FieldJournalHandler)
 
 
@@ -142,10 +147,12 @@ class FieldJournalHandler(BaseHTTPRequestHandler):
             self._list_notes()
         elif self.path.partition("?")[0] == EXPORT_PATH:
             self._export_journal(self.server.journal)
+        elif match := PHOTO_PATH.fullmatch(self.path):
+            self._serve_photos(*match.groups())
         else:
             self._respond(HTTPStatus.NOT_FOUND, {"ok": False, "error": {"code": "not_found", "message": "Route not found", "retryable": False}})
 
-    def _authenticate(self, scope: str) -> dict[str, Any] | None:
+    def _authenticate(self, scope: str | tuple[str, ...]) -> dict[str, Any] | None:
         values = self.headers.get_all("Authorization", [])
         authorization = values[0] if len(values) == 1 else ""
         if not authorization.lower().startswith("bearer "):
@@ -165,7 +172,7 @@ class FieldJournalHandler(BaseHTTPRequestHandler):
         }})
 
     def _export_journal(self, journal: ObservationStore) -> None:
-        claims = self._authenticate(EXPORT_SCOPE)
+        claims = self._authenticate((EXPORT_SCOPE, GATEWAY_EXPORT_SCOPE))
         if claims is None:
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -203,33 +210,44 @@ class FieldJournalHandler(BaseHTTPRequestHandler):
             except OSError:
                 self.close_connection = True
 
-    def _read_arguments(self) -> dict[str, Any] | None:
+    def _fail(self, status: HTTPStatus, code: str) -> None:
+        self._respond(status, {"ok": False, "error": {"code": code}})
+
+    def _read_body(self, content_type: str, max_bytes: int) -> bytes | None:
         content_types = self.headers.get_all("Content-Type", [])
         if (self.headers.get_all("Transfer-Encoding") or len(content_types) != 1
-                or content_types[0].split(";")[0].strip().lower() != "application/json"):
-            self._respond(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": {"code": "invalid_body", "message": "JSON body required", "retryable": False}})
+                or content_types[0].split(";")[0].strip().lower() != content_type):
+            self._fail(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "invalid_body")
             return None
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,8}", lengths[0]):
             self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": {"code": "invalid_body", "message": "One valid Content-Length is required", "retryable": False}})
             return None
         size = int(lengths[0])
-        if size > MAX_BODY_BYTES:
-            self._respond(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": {"code": "invalid_body", "message": "Invalid body size", "retryable": False}})
+        if size > max_bytes:
+            self._fail(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "invalid_body")
             return None
         try:
             self.connection.settimeout(10)
             raw = self.rfile.read(size)
-            if len(raw) != size:
-                raise ValueError("incomplete HTTP body")
+            if len(raw) == size:
+                return raw
+            self._fail(HTTPStatus.BAD_REQUEST, "invalid_body")
+        except OSError:
+            self.close_connection = True
+        return None
+
+    def _read_arguments(self) -> dict[str, Any] | None:
+        raw = self._read_body("application/json", MAX_BODY_BYTES)
+        if raw is None:
+            return None
+        try:
             arguments = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_pairs)
             if not isinstance(arguments, dict):
                 raise ValueError("expected an object")
             return arguments
         except (ValueError, RecursionError):
             self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": {"code": "invalid_arguments", "message": "Expected a JSON object without duplicate keys", "retryable": False}})
-        except OSError:
-            self.close_connection = True
         return None
 
     def _serve_ui(self) -> None:
@@ -246,7 +264,7 @@ class FieldJournalHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -272,7 +290,163 @@ class FieldJournalHandler(BaseHTTPRequestHandler):
             "next": rows[PAGE_SIZE - 1].id if len(rows) > PAGE_SIZE else None,
         }})
 
+    def do_PUT(self) -> None:
+        self._mutate_note(delete=False)
+
+    def do_DELETE(self) -> None:
+        if (match := PHOTO_PATH.fullmatch(self.path)) and match[2] is not None:
+            self._write_photo(match[1], match[2])
+            return
+        self._mutate_note(delete=True)
+
+    def _read_revision(self) -> int | None:
+        versions = self.headers.get_all("If-Match", [])
+        if not versions:
+            self._fail(HTTPStatus.PRECONDITION_REQUIRED, "revision_required")
+        elif len(versions) != 1 or not re.fullmatch(r'"[1-9][0-9]{0,18}"', versions[0]):
+            self._fail(HTTPStatus.BAD_REQUEST, "invalid_revision")
+        else:
+            return int(versions[0][1:-1])
+        return None
+
+    def _has_body(self) -> bool:
+        return bool(self.headers.get_all("Transfer-Encoding")) or self.headers.get_all("Content-Length", []) not in ([], ["0"])
+
+    def _serve_photos(self, identifier: str, photo_id: str | None) -> None:
+        claims = self._authenticate(READ_SCOPE)
+        if claims is None:
+            return
+        if self._has_body():
+            self._fail(HTTPStatus.BAD_REQUEST, "invalid_arguments")
+            return
+        owner = claims["sub"]
+        journal = self.server.journal
+        try:
+            if photo_id is None:
+                photos = journal.list_photos(identifier, owner=owner)
+                if photos or journal.get(identifier, owner=owner) is not None:
+                    self._respond(HTTPStatus.OK, {"ok": True, "result": {"items": [asdict(p) for p in photos]}})
+                    return
+                photo = None
+            else:
+                photo = journal.get_photo(identifier, photo_id, owner=owner)
+        except ObservationError:
+            self._fail(HTTPStatus.BAD_REQUEST, "invalid_arguments")
+            return
+        except sqlite3.Error:
+            self._fail(HTTPStatus.SERVICE_UNAVAILABLE, "storage_unavailable")
+            return
+        if photo is None:
+            self._fail(HTTPStatus.NOT_FOUND, "not_found")
+            return
+        try:
+            self.connection.settimeout(10)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(photo.jpeg)))
+            self.send_header("Cache-Control", "no-store, private")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(photo.jpeg)
+        except OSError:
+            self.close_connection = True
+
+    def _write_photo(self, identifier: str, photo_id: str | None) -> None:
+        claims = self._authenticate(EDIT_SCOPE)
+        if claims is None:
+            return
+        revision = self._read_revision()
+        if revision is None:
+            return
+        owner = claims["sub"]
+        journal = self.server.journal
+        try:
+            if photo_id is not None:
+                if self._has_body():
+                    raise ObservationError("delete does not accept a body")
+                updated = journal.delete_photo(identifier, photo_id, owner=owner, revision=revision)
+                if updated is not None:
+                    self._respond(HTTPStatus.OK, {"ok": True, "result": {"revision": updated}})
+                    return
+            else:
+                if not self.server.photo_upload_slot.acquire(blocking=False):
+                    self._fail(HTTPStatus.SERVICE_UNAVAILABLE, "photo_upload_busy")
+                    return
+                try:
+                    raw = self._read_body("application/octet-stream", MAX_PHOTO_BYTES)
+                    if raw is None:
+                        return
+                    photo = journal.add_photo(identifier, owner=owner, revision=revision, raw=raw)
+                finally:
+                    self.server.photo_upload_slot.release()
+                if photo is not None:
+                    self._respond(HTTPStatus.CREATED, {"ok": True, "result": {
+                        "photo": asdict(photo), "revision": revision + 1,
+                    }})
+                    return
+        except RevisionConflict:
+            self._fail(HTTPStatus.PRECONDITION_FAILED, "revision_conflict")
+            return
+        except PhotoQuotaExceeded:
+            self._fail(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "photo_quota")
+            return
+        except PhotoError:
+            self._fail(HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_photo")
+            return
+        except ObservationError:
+            self._fail(HTTPStatus.BAD_REQUEST, "invalid_arguments")
+            return
+        except sqlite3.Error:
+            self._fail(HTTPStatus.SERVICE_UNAVAILABLE, "storage_unavailable")
+            return
+        self._fail(HTTPStatus.NOT_FOUND, "not_found")
+
+    def _mutate_note(self, *, delete: bool) -> None:
+        prefix = NOTES_PATH + "/"
+        if not self.path.startswith(prefix):
+            self._fail(HTTPStatus.NOT_FOUND, "not_found")
+            return
+        claims = self._authenticate(EDIT_SCOPE)
+        if claims is None:
+            return
+        identifier = self.path.removeprefix(prefix)
+        revision = self._read_revision()
+        if revision is None:
+            return
+        journal = self.server.journal
+        try:
+            if delete:
+                if self._has_body():
+                    raise ObservationError("delete does not accept a body")
+                found = journal.delete(identifier, owner=claims["sub"], revision=revision)
+                result = {"id": identifier, "deleted": True}
+            else:
+                arguments = self._read_arguments()
+                if arguments is None:
+                    return
+                if arguments.keys() != {"title", "notes"}:
+                    raise ObservationError("unexpected update fields")
+                row = journal.update(identifier, owner=claims["sub"], revision=revision, **arguments)
+                found = row is not None
+                result = asdict(row) if row is not None else None
+        except RevisionConflict:
+            self._fail(HTTPStatus.PRECONDITION_FAILED, "revision_conflict")
+            return
+        except ObservationError:
+            self._fail(HTTPStatus.BAD_REQUEST, "invalid_arguments")
+            return
+        except sqlite3.Error:
+            self._fail(HTTPStatus.SERVICE_UNAVAILABLE, "storage_unavailable")
+            return
+        if not found:
+            self._fail(HTTPStatus.NOT_FOUND, "not_found")
+            return
+        self._respond(HTTPStatus.OK, {"ok": True, "result": result})
+
     def do_POST(self) -> None:
+        if (match := PHOTO_PATH.fullmatch(self.path)) and match[2] is None:
+            self._write_photo(match[1], None)
+            return
         if self.path not in (NOTES_PATH, "/tools/capabilities"):
             self._respond(HTTPStatus.NOT_FOUND, {"ok": False, "error": {"code": "not_found"}})
             return
