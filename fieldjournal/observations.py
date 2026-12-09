@@ -31,6 +31,44 @@ MAX_PHOTO_BYTES_PER_OBSERVATION = 24 * 1024 * 1024
 MAX_EXPORT_OBSERVATIONS = 500
 MAX_EXPORT_PHOTO_BYTES = 128 * 1024 * 1024
 
+JOURNAL_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS observations (
+        owner TEXT NOT NULL,
+        id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        notes TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (owner, id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS observation_photos (
+        owner TEXT NOT NULL,
+        observation_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        jpeg BLOB NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (owner, observation_id, id),
+        FOREIGN KEY (owner, observation_id)
+            REFERENCES observations (owner, id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS observation_geo (
+        owner TEXT NOT NULL,
+        observation_id TEXT NOT NULL,
+        region_id TEXT,
+        fieldguide_region TEXT,
+        track_id TEXT,
+        point_sequence INTEGER,
+        latitude REAL,
+        longitude REAL,
+        PRIMARY KEY (owner, observation_id),
+        FOREIGN KEY (owner, observation_id)
+            REFERENCES observations (owner, id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+"""
+
 
 class ObservationError(ValueError):
     """An observation operation has invalid inputs."""
@@ -117,47 +155,7 @@ class ObservationStore:
             if not stat.S_ISREG(mode) or mode & 0o077:
                 raise ObservationError("observation database must be a private regular file")
         with closing(self._connect()) as db, db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS observations (
-                    owner TEXT NOT NULL,
-                    id TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    notes TEXT NOT NULL,
-                    revision INTEGER NOT NULL CHECK (revision >= 1),
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (owner, id)
-                ) WITHOUT ROWID
-            """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS observation_photos (
-                    owner TEXT NOT NULL,
-                    observation_id TEXT NOT NULL,
-                    id TEXT NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    jpeg BLOB NOT NULL,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY (owner, observation_id, id),
-                    FOREIGN KEY (owner, observation_id)
-                        REFERENCES observations (owner, id) ON DELETE CASCADE
-                ) WITHOUT ROWID
-            """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS observation_geo (
-                    owner TEXT NOT NULL,
-                    observation_id TEXT NOT NULL,
-                    region_id TEXT,
-                    fieldguide_region TEXT,
-                    track_id TEXT,
-                    point_sequence INTEGER,
-                    latitude REAL,
-                    longitude REAL,
-                    PRIMARY KEY (owner, observation_id),
-                    FOREIGN KEY (owner, observation_id)
-                        REFERENCES observations (owner, id) ON DELETE CASCADE
-                ) WITHOUT ROWID
-            """)
+            db.executescript(JOURNAL_SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.database.as_uri() + "?mode=rw", uri=True)
@@ -298,6 +296,32 @@ class ObservationStore:
                 (owner, identifier, photo_id),
             ).fetchone()
         return StoredPhoto(PhotoInfo(*row[:-1]), row[-1]) if row is not None else None
+
+    def delete_photo(self, identifier: str, photo_id: str, *, owner: str, revision: int) -> int | None:
+        _caller(owner)
+        _identifier(identifier)
+        _identifier(photo_id)
+        _revision(revision)
+        if revision == _MAX_REVISION:
+            raise ObservationError("observation revision cannot be incremented")
+        keys = (owner, identifier, photo_id)
+        with closing(self._connect()) as db, db:
+            cursor = db.execute(
+                """DELETE FROM observation_photos WHERE owner = ? AND observation_id = ? AND id = ?
+                   AND EXISTS (SELECT 1 FROM observations WHERE owner = ? AND id = ? AND revision = ?)""",
+                (*keys, owner, identifier, revision),
+            )
+            if not cursor.rowcount:
+                if db.execute(
+                    "SELECT 1 FROM observation_photos WHERE owner = ? AND observation_id = ? AND id = ?", keys,
+                ).fetchone() is not None:
+                    self._require_current_or_missing(db, owner, identifier)
+                return None
+            db.execute(
+                "UPDATE observations SET revision = revision + 1, updated_at = ? WHERE owner = ? AND id = ?",
+                (_now(), owner, identifier),
+            )
+        return revision + 1
 
     @staticmethod
     def _geo(db: sqlite3.Connection, identifier: str, owner: str) -> ObservationGeo | None:
