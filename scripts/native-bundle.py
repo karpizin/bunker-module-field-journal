@@ -34,7 +34,7 @@ def build(revision: str, wheel: Path, output: Path) -> dict:
     ).strip()
     source = subprocess.check_output(
         ["git", "archive", "--format=tar", commit, "fieldjournal", "module.yaml", "requirements.txt", "README.md",
-         "docs/MVP_1_5.md", "docs/OFFLINE_1_5.md"],
+         "CHANGELOG.md", "docs/MVP_1_5.md", "docs/OFFLINE_1_5.md", "docs/FIELD_JOURNAL_DEV_EVIDENCE.md"],
         cwd=root,
     )
     files = {}
@@ -45,8 +45,11 @@ def build(revision: str, wheel: Path, output: Path) -> dict:
             elif not member.isdir():
                 raise ValueError("bundle sources must contain only regular files")
     requirement = files["requirements.txt"].decode()
-    version = re.match(r"Pillow==(\d+\.\d+\.\d+)(?:[ \t]|$)", requirement)
-    if version is None or not re.fullmatch(rf"pillow-{re.escape(version[1])}-cp312-cp312-macosx_\d+_\d+_arm64\.whl", wheel.name):
+    module_version = re.search(r"^version: ([0-9]+\.[0-9]+\.[0-9]+)$", files["module.yaml"].decode(), re.MULTILINE)
+    if module_version is None:
+        raise ValueError("module manifest must declare a release version")
+    pillow = re.match(r"Pillow==(\d+\.\d+\.\d+)(?:[ \t]|$)", requirement)
+    if pillow is None or not re.fullmatch(rf"pillow-{re.escape(pillow[1])}-cp312-cp312-macosx_\d+_\d+_arm64\.whl", wheel.name):
         raise ValueError("expected the matching Darwin arm64 Pillow wheel")
     if wheel.stat().st_size > 16 * 1024 * 1024:
         raise ValueError("wheel exceeds the module build input limit")
@@ -57,7 +60,8 @@ def build(revision: str, wheel: Path, output: Path) -> dict:
     payload[f"wheelhouse/{wheel.name}"] = wheel_data
     manifest = {
         "schema": "field-journal.native-offline/v1", "source_commit": commit, "platform": "macos/arm64",
-        "python": platform.python_version(), "files": {path: digest(data) for path, data in sorted(payload.items())},
+        "module_version": module_version[1], "python": platform.python_version(),
+        "files": {path: digest(data) for path, data in sorted(payload.items())},
     }
     payload["manifest.json"] = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
     with TemporaryDirectory(prefix=".fieldjournal-build-", dir=output.parent) as temporary:
