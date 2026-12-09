@@ -34,7 +34,8 @@ def build(revision: str, wheel: Path, output: Path) -> dict:
     ).strip()
     source = subprocess.check_output(
         ["git", "archive", "--format=tar", commit, "fieldjournal", "module.yaml", "requirements.txt", "README.md",
-         "CHANGELOG.md", "docs/MVP_1_5.md", "docs/OFFLINE_1_5.md", "docs/FIELD_JOURNAL_DEV_EVIDENCE.md"],
+         "CHANGELOG.md", "docs/API.md", "docs/DEVELOPMENT.md", "docs/FIELD_JOURNAL_DEV_EVIDENCE.md",
+         "docs/MVP_1_5.md", "docs/OFFLINE_1_5.md", "docs/OPERATIONS.md", "docs/USER_GUIDE.md"],
         cwd=root,
     )
     files = {}
